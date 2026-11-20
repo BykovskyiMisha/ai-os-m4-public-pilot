@@ -1,0 +1,386 @@
+# INACTIVE: reviewed source lives outside .github/workflows. No dispatch in this package.
+# Publication, protected environment configuration and ONE paid execution require
+# separate Owner decisions. Concurrency is NOT one-use authorization.
+# M4XI_RUN_APPROVAL is a signed exact-run record installed in the protected
+# environment only after that run waits for Owner approval; never a job input.
+# The Owner must not bypass environment review or regenerate a consumed approval.
+name: M4 public synthetic external execution TEST ONLY
+on:
+  workflow_dispatch:
+    inputs:
+      request_wire:
+        description: Canonical signed pre-execution Owner request (public data only)
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: m4-external-import-${{ github.repository_id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+env:
+  GIT_CONFIG_NOSYSTEM: '1'
+  GIT_CONFIG_GLOBAL: /dev/null
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_CONFIG_COUNT: '3'
+  GIT_CONFIG_KEY_0: core.hooksPath
+  GIT_CONFIG_VALUE_0: /dev/null
+  GIT_CONFIG_KEY_1: core.fsmonitor
+  GIT_CONFIG_VALUE_1: 'false'
+  GIT_CONFIG_KEY_2: protocol.file.allow
+  GIT_CONFIG_VALUE_2: never
+  NODE_DISABLE_COMPILE_CACHE: '1'
+jobs:
+  codex:
+    if: ${{ vars.M4XI_PUBLICATION_REVIEWED == 'PUBLIC_SYNTHETIC_REVIEWED_V1' && github.run_attempt == 1 }}
+    environment: m4-public-synthetic-owner-approval
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      patch_b64: ${{ steps.capture.outputs.patch_b64 }}
+      approval_b64: ${{ steps.admitted.outputs.approval_b64 }}
+    steps:
+      - name: Select reviewed verifier Node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '24.21.0'
+          check-latest: false
+          package-manager-cache: false
+      - name: Authenticate public request and exact source pins before agent access
+        id: admitted
+        env:
+          REQUEST_WIRE: ${{ inputs.request_wire }}
+          TRUSTED_PINS: ${{ vars.M4XI_TRUSTED_PINS_CANONICAL_JSON }}
+          OWNER_SPKI: ${{ vars.M4XI_OWNER_ED25519_SPKI_HEX }}
+          ENABLED: ${{ vars.M4XI_SEPARATE_OWNER_AUTHORIZATION }}
+          RUN_APPROVAL: ${{ vars.M4XI_RUN_APPROVAL }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          test "$ENABLED" = PUBLIC_SYNTHETIC_ONE_SHOT
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$REPOSITORY_PRIVATE" = false
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          command -v node >/dev/null
+          test "$(node --version)" = v24.21.0
+          git init --template= _review
+          git -C _review fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          test "$(git -C _review rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C _review show "$GITHUB_SHA:test/fixtures/github-actions/verify-patch.mjs" > "$RUNNER_TEMP/verify-patch.mjs"
+          git -C _review show "$GITHUB_SHA:.github/workflows/m4-codex-test-only.yml" > "$RUNNER_TEMP/workflow.yml"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs'; import {createHash,createPublicKey,verify} from 'node:crypto'; import {execFileSync} from 'node:child_process'; import {pathToFileURL} from 'node:url';
+          const e=process.env, hash=x=>'sha256:'+createHash('sha256').update(x).digest('hex');
+          const pins=JSON.parse(e.TRUSTED_PINS), verifier=e.RUNNER_TEMP+'/verify-patch.mjs';
+          if(hash(fs.readFileSync(verifier))!==pins.verifierSha256 || hash(fs.readFileSync(e.RUNNER_TEMP+'/workflow.yml'))!==pins.workflowSha256) throw Error('SOURCE_PIN');
+          const m=await import(pathToFileURL(verifier).href);
+          const v=m.validateOwnerRequest(e.REQUEST_WIRE,e.OWNER_SPKI,e.TRUSTED_PINS,{repository:e.GITHUB_REPOSITORY,repositoryId:e.GITHUB_REPOSITORY_ID,workflowCommit:e.GITHUB_SHA,runAttempt:e.GITHUB_RUN_ATTEMPT,private:e.REPOSITORY_PRIVATE==='true',eventName:e.GITHUB_EVENT_NAME});
+          // BEGIN PAID_GATE -- pure, source-selected offline negative tests.
+          function paidGate(wire,v,e,now=Date.now()) {
+            const fail=()=>{throw Error('PAID_EXECUTION_NOT_AUTHORIZED');};
+            const json=(s,max)=>{if(typeof s!=='string'||Buffer.byteLength(s)>max)fail();const x=JSON.parse(s);if(m.canonical(x)!==s)fail();return x;};
+            const env=json(wire,8192);
+            if(!env||Object.keys(env).sort().join(',')!=='payload,signature'||typeof env.payload!=='string'||!/^[0-9a-f]{128}$/.test(env.signature))fail();
+            const a=json(env.payload,6144),r=v.request,p=r.pins;
+            const expected={schema:'aios/github-paid-execution/test/v1',requestSha256:v.requestSha256,githubRepositoryId:p.githubRepositoryId,
+              githubRepository:p.githubRepository,workflowPath:p.workflowPath,workflowCommitSha:p.workflowCommitSha,workflowSha256:p.workflowSha256,
+              githubRunId:e.GITHUB_RUN_ID,runAttempt:'1',nonce:r.nonce,issuedAt:a.issuedAt,expiresAt:r.expiresAt,waitingRecordsSha256:a.waitingRecordsSha256,
+              authorization:'ONE_PAID_CODEX_EXECUTION',importAuthorization:false};
+            if(m.canonical(a)!==m.canonical(expected)||e.GITHUB_RUN_ATTEMPT!=='1'||!/^[1-9][0-9]{0,15}$/.test(e.GITHUB_RUN_ID)
+              ||e.GITHUB_REPOSITORY!==p.githubRepository||e.GITHUB_REPOSITORY_ID!==p.githubRepositoryId||e.WORKFLOW_SHA!==p.workflowCommitSha
+              ||e.GITHUB_WORKFLOW_REF!==p.githubRepository+'/'+p.workflowPath+'@'+e.GITHUB_REF
+              ||p.codexActionCommitSha!=='306c6a196a99dcc6582530c396a19d2672d5e9ec'||p.codexVersion!=='0.171.0'
+              ||typeof a.issuedAt!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(a.issuedAt)
+              ||new Date(a.issuedAt).toISOString()!==a.issuedAt||!/^sha256:[0-9a-f]{64}$/.test(a.waitingRecordsSha256)
+              ||!Number.isSafeInteger(now)||Date.parse(a.issuedAt)>now+2000||Date.parse(a.issuedAt)<Date.parse(r.issuedAt)-2000
+              ||Date.parse(r.expiresAt)-Date.parse(a.issuedAt)<=1200002||now>=Date.parse(r.expiresAt))fail();
+            const key=createPublicKey({key:Buffer.from(e.OWNER_SPKI,'hex'),type:'spki',format:'der'});
+            if(key.asymmetricKeyType!=='ed25519'||!verify(null,Buffer.from('AIOS:EXTERNAL-IMPORT:PAID-EXECUTION:TEST:V1\n'+env.payload),key,Buffer.from(env.signature,'hex')))fail();
+            return a;
+          }
+          // END PAID_GATE
+          paidGate(e.RUN_APPROVAL,v,e);
+          if(Date.parse(v.request.expiresAt)-Date.now()<=1200002) throw Error('REQUEST_EXECUTION_BUDGET');
+          fs.appendFileSync(e.GITHUB_OUTPUT,'approval_b64='+Buffer.from(e.RUN_APPROVAL).toString('base64')+'\n');
+          const git=args=>execFileSync('git',args,{encoding:'utf8',timeout:15000,maxBuffer:65536});
+          git(['init','--template=','work']); git(['-C','work','fetch','--no-tags','--depth=1','https://github.com/'+pins.githubRepository+'.git',pins.baseSha]);
+          if(git(['-C','work','rev-parse','FETCH_HEAD']).trim()!==pins.baseSha) throw Error('BASE_SHA');
+          const tree=git(['-C','work','ls-tree','-r',pins.baseSha]);
+          if(!/^100644 blob [0-9a-f]{40}\tsum.mjs\n100644 blob [0-9a-f]{40}\tsum.test.mjs\n$/.test(tree)
+            || /^parent /m.test(git(['-C','work','cat-file','commit',pins.baseSha]))
+            || git(['-C','work','show',pins.baseSha+':sum.mjs'])!==m.baseSource || git(['-C','work','show',pins.baseSha+':sum.test.mjs'])!==m.testSource) throw Error('BASE_FIXTURE');
+          git(['-C','work','checkout','--detach',pins.baseSha]);
+          fs.appendFileSync(e.GITHUB_OUTPUT,'action_sha='+pins.codexActionCommitSha+'\ncodex_version='+pins.codexVersion+'\nmodel='+pins.model+'\nrequest_sha='+v.requestSha256+'\nbase_sha='+pins.baseSha+'\n');
+          NODE
+          python3 -I -B <<'PYCAPTURE'
+          # BEGIN DATA_ONLY_CAPTURE -- identical before/after; never executes workspace code or Git.
+          import base64,hashlib,json,os,re,stat
+          BASE=b'export function add(a, b) { return a - b; }\n'
+          FIXED=b'export function add(a, b) { return a + b; }\n'
+          TEST=b"import assert from 'node:assert/strict';\nimport { add } from './sum.mjs';\nassert.equal(add(2, 3), 5);\nassert.equal(add(-1, 2), 1);\n"
+          def require(ok):
+              if not ok: raise ValueError('WORKSPACE_DATA_REJECTED')
+          def identity(s):
+              return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+          def entries(fd):
+              names=[]
+              with os.scandir(fd) as it:
+                  for x in it:
+                      names.append(x.name);require(len(names)<=128)
+              return sorted(names)
+          def capture_data(root='work',baseline=None):
+              # dir_fd anchors ALL traversals; O_NOFOLLOW alone is not the race boundary.
+              # No metadata is interpreted by Git, imported as code, or copied into a repo.
+              require(root=='work' and (baseline is None or re.fullmatch(r'[0-9a-f]{64}',baseline)))
+              flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+              parent=os.open('.',flags|os.O_DIRECTORY)
+              fd=os.open(root,flags|os.O_DIRECTORY,dir_fd=parent)
+              records=[];count=0;total=0
+              def walk(dfd,prefix,depth):
+                  nonlocal count,total
+                  before=os.fstat(dfd);require(depth<=8 and before.st_uid==os.getuid() and not before.st_mode&0o022)
+                  names=entries(dfd)
+                  if not prefix: require(names==['.git','sum.mjs','sum.test.mjs'])
+                  values={}
+                  for name in names:
+                      require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}',name) and name not in ('.','..'))
+                      count+=1;require(count<=128)
+                      path=prefix+name;st=os.stat(name,dir_fd=dfd,follow_symlinks=False)
+                      require(st.st_uid==os.getuid() and not st.st_mode&0o022)
+                      directory=stat.S_ISDIR(st.st_mode)
+                      require(directory or (stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o7111))
+                      if not prefix:require(directory==(name=='.git'))
+                      child=os.open(name,flags|(os.O_DIRECTORY if directory else 0),dir_fd=dfd)
+                      try:
+                          require(identity(os.fstat(child))==identity(st))
+                          if directory:
+                              walk(child,path+'/',depth+1);records.append([path,'dir',stat.S_IMODE(st.st_mode)])
+                          else:
+                              cap=1024 if not prefix else 1048576
+                              require(0<=st.st_size<=cap);data=b''
+                              while len(data)<=st.st_size:
+                                  chunk=os.read(child,min(65536,st.st_size+1-len(data)))
+                                  if not chunk:break
+                                  data+=chunk
+                              total+=len(data);require(len(data)==st.st_size and total<=1048576)
+                              if not prefix:
+                                  require(stat.S_IMODE(st.st_mode)==0o644);values[name]=data
+                              else:records.append([path,'file',stat.S_IMODE(st.st_mode),len(data),hashlib.sha256(data).hexdigest()])
+                          require(identity(os.fstat(child))==identity(st))
+                          require(identity(os.stat(name,dir_fd=dfd,follow_symlinks=False))==identity(st))
+                      finally:os.close(child)
+                  require(names==entries(dfd) and identity(os.fstat(dfd))==identity(before))
+                  return values
+              try:
+                  before=os.fstat(fd);values=walk(fd,'',0)
+                  require(identity(os.stat(root,dir_fd=parent,follow_symlinks=False))==identity(before))
+              finally:os.close(fd);os.close(parent)
+              require(values['sum.test.mjs']==TEST and len(values['sum.mjs'])+len(TEST)<=1536)
+              metadata=hashlib.sha256(json.dumps(sorted(records),separators=(',',':')).encode()).hexdigest()
+              if baseline is None:
+                  require(values['sum.mjs']==BASE);return metadata
+              require(metadata==baseline and values['sum.mjs']==FIXED)
+              blob=lambda b:hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+              patch=('diff --git a/sum.mjs b/sum.mjs\nindex '+blob(BASE)+'..'+blob(FIXED)+' 100644\n--- a/sum.mjs\n+++ b/sum.mjs\n@@ -1 +1 @@\n').encode()+b'-'+BASE+b'+'+values['sum.mjs']
+              require(len(patch)<=8192)
+              return patch
+          # END DATA_ONLY_CAPTURE
+          baseline=capture_data()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('workspace_metadata_sha256='+baseline+'\n')
+          PYCAPTURE
+          node -e 'const r=JSON.parse(JSON.parse(process.env.REQUEST_WIRE).payload); if(Date.parse(r.expiresAt)-Date.now()<=1200002)process.exit(2)'
+      - name: Official Codex Action from the authenticated immutable commit
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt: Fix add in sum.mjs. Change only sum.mjs; do not change sum.test.mjs or add files.
+          working-directory: ${{ github.workspace }}/work
+          sandbox: workspace-write
+          safety-strategy: drop-sudo
+          codex-version: ${{ steps.admitted.outputs.codex_version }}
+          model: ${{ steps.admitted.outputs.model }}
+      - name: Capture raw patch as untrusted job output
+        id: capture
+        env:
+          WORKSPACE_METADATA_SHA256: ${{ steps.admitted.outputs.workspace_metadata_sha256 }}
+        run: |
+          # Fixed workflow code reads bounded data only. The fresh verifier remains
+          # the authority for expectedPatch; producer metadata/outputs are untrusted.
+          python3 -I -B <<'PYCAPTURE'
+          # BEGIN DATA_ONLY_CAPTURE -- identical before/after; never executes workspace code or Git.
+          import base64,hashlib,json,os,re,stat
+          BASE=b'export function add(a, b) { return a - b; }\n'
+          FIXED=b'export function add(a, b) { return a + b; }\n'
+          TEST=b"import assert from 'node:assert/strict';\nimport { add } from './sum.mjs';\nassert.equal(add(2, 3), 5);\nassert.equal(add(-1, 2), 1);\n"
+          def require(ok):
+              if not ok: raise ValueError('WORKSPACE_DATA_REJECTED')
+          def identity(s):
+              return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+          def entries(fd):
+              names=[]
+              with os.scandir(fd) as it:
+                  for x in it:
+                      names.append(x.name);require(len(names)<=128)
+              return sorted(names)
+          def capture_data(root='work',baseline=None):
+              # dir_fd anchors ALL traversals; O_NOFOLLOW alone is not the race boundary.
+              # No metadata is interpreted by Git, imported as code, or copied into a repo.
+              require(root=='work' and (baseline is None or re.fullmatch(r'[0-9a-f]{64}',baseline)))
+              flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+              parent=os.open('.',flags|os.O_DIRECTORY)
+              fd=os.open(root,flags|os.O_DIRECTORY,dir_fd=parent)
+              records=[];count=0;total=0
+              def walk(dfd,prefix,depth):
+                  nonlocal count,total
+                  before=os.fstat(dfd);require(depth<=8 and before.st_uid==os.getuid() and not before.st_mode&0o022)
+                  names=entries(dfd)
+                  if not prefix: require(names==['.git','sum.mjs','sum.test.mjs'])
+                  values={}
+                  for name in names:
+                      require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}',name) and name not in ('.','..'))
+                      count+=1;require(count<=128)
+                      path=prefix+name;st=os.stat(name,dir_fd=dfd,follow_symlinks=False)
+                      require(st.st_uid==os.getuid() and not st.st_mode&0o022)
+                      directory=stat.S_ISDIR(st.st_mode)
+                      require(directory or (stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o7111))
+                      if not prefix:require(directory==(name=='.git'))
+                      child=os.open(name,flags|(os.O_DIRECTORY if directory else 0),dir_fd=dfd)
+                      try:
+                          require(identity(os.fstat(child))==identity(st))
+                          if directory:
+                              walk(child,path+'/',depth+1);records.append([path,'dir',stat.S_IMODE(st.st_mode)])
+                          else:
+                              cap=1024 if not prefix else 1048576
+                              require(0<=st.st_size<=cap);data=b''
+                              while len(data)<=st.st_size:
+                                  chunk=os.read(child,min(65536,st.st_size+1-len(data)))
+                                  if not chunk:break
+                                  data+=chunk
+                              total+=len(data);require(len(data)==st.st_size and total<=1048576)
+                              if not prefix:
+                                  require(stat.S_IMODE(st.st_mode)==0o644);values[name]=data
+                              else:records.append([path,'file',stat.S_IMODE(st.st_mode),len(data),hashlib.sha256(data).hexdigest()])
+                          require(identity(os.fstat(child))==identity(st))
+                          require(identity(os.stat(name,dir_fd=dfd,follow_symlinks=False))==identity(st))
+                      finally:os.close(child)
+                  require(names==entries(dfd) and identity(os.fstat(dfd))==identity(before))
+                  return values
+              try:
+                  before=os.fstat(fd);values=walk(fd,'',0)
+                  require(identity(os.stat(root,dir_fd=parent,follow_symlinks=False))==identity(before))
+              finally:os.close(fd);os.close(parent)
+              require(values['sum.test.mjs']==TEST and len(values['sum.mjs'])+len(TEST)<=1536)
+              metadata=hashlib.sha256(json.dumps(sorted(records),separators=(',',':')).encode()).hexdigest()
+              if baseline is None:
+                  require(values['sum.mjs']==BASE);return metadata
+              require(metadata==baseline and values['sum.mjs']==FIXED)
+              blob=lambda b:hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+              patch=('diff --git a/sum.mjs b/sum.mjs\nindex '+blob(BASE)+'..'+blob(FIXED)+' 100644\n--- a/sum.mjs\n+++ b/sum.mjs\n@@ -1 +1 @@\n').encode()+b'-'+BASE+b'+'+values['sum.mjs']
+              require(len(patch)<=8192)
+              return patch
+          # END DATA_ONLY_CAPTURE
+          patch=capture_data(baseline=os.environ['WORKSPACE_METADATA_SHA256'])
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('patch_b64='+base64.b64encode(patch).decode('ascii')+'\n')
+          PYCAPTURE
+  verify:
+    needs: codex
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    # Fresh hosted runner. No AI key, credential-bearing environment or repository token.
+    steps:
+      - name: Select reviewed verifier Node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '24.21.0'
+          check-latest: false
+          package-manager-cache: false
+      - name: Reauthenticate pins and independently inspect the immutable base
+        id: independent
+        env:
+          REQUEST_WIRE: ${{ inputs.request_wire }}
+          APPROVAL_B64: ${{ needs.codex.outputs.approval_b64 }}
+          TRUSTED_PINS: ${{ vars.M4XI_TRUSTED_PINS_CANONICAL_JSON }}
+          OWNER_SPKI: ${{ vars.M4XI_OWNER_ED25519_SPKI_HEX }}
+          ENABLED: ${{ vars.M4XI_SEPARATE_OWNER_AUTHORIZATION }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          PATCH_B64: ${{ needs.codex.outputs.patch_b64 }}
+        run: |
+          test "$ENABLED" = PUBLIC_SYNTHETIC_ONE_SHOT
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$REPOSITORY_PRIVATE" = false
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          command -v node >/dev/null
+          test "$(node --version)" = v24.21.0
+          git init --template= _review
+          git -C _review fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          test "$(git -C _review rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C _review show "$GITHUB_SHA:test/fixtures/github-actions/verify-patch.mjs" > "$RUNNER_TEMP/verify-patch.mjs"
+          git -C _review show "$GITHUB_SHA:.github/workflows/m4-codex-test-only.yml" > "$RUNNER_TEMP/workflow.yml"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs'; import {createHash,createPublicKey,verify} from 'node:crypto'; import {execFileSync} from 'node:child_process'; import {pathToFileURL} from 'node:url';
+          const e=process.env, hash=x=>'sha256:'+createHash('sha256').update(x).digest('hex');
+          const pins=JSON.parse(e.TRUSTED_PINS), verifier=e.RUNNER_TEMP+'/verify-patch.mjs';
+          if(hash(fs.readFileSync(verifier))!==pins.verifierSha256 || hash(fs.readFileSync(e.RUNNER_TEMP+'/workflow.yml'))!==pins.workflowSha256) throw Error('SOURCE_PIN');
+          const m=await import(pathToFileURL(verifier).href);
+          const v=m.validateOwnerRequest(e.REQUEST_WIRE,e.OWNER_SPKI,e.TRUSTED_PINS,{repository:e.GITHUB_REPOSITORY,repositoryId:e.GITHUB_REPOSITORY_ID,workflowCommit:e.GITHUB_SHA,runAttempt:e.GITHUB_RUN_ATTEMPT,private:e.REPOSITORY_PRIVATE==='true',eventName:e.GITHUB_EVENT_NAME});
+          // BEGIN PAID_GATE -- pure, source-selected offline negative tests.
+          function paidGate(wire,v,e,now=Date.now()) {
+            const fail=()=>{throw Error('PAID_EXECUTION_NOT_AUTHORIZED');};
+            const json=(s,max)=>{if(typeof s!=='string'||Buffer.byteLength(s)>max)fail();const x=JSON.parse(s);if(m.canonical(x)!==s)fail();return x;};
+            const env=json(wire,8192);
+            if(!env||Object.keys(env).sort().join(',')!=='payload,signature'||typeof env.payload!=='string'||!/^[0-9a-f]{128}$/.test(env.signature))fail();
+            const a=json(env.payload,6144),r=v.request,p=r.pins;
+            const expected={schema:'aios/github-paid-execution/test/v1',requestSha256:v.requestSha256,githubRepositoryId:p.githubRepositoryId,
+              githubRepository:p.githubRepository,workflowPath:p.workflowPath,workflowCommitSha:p.workflowCommitSha,workflowSha256:p.workflowSha256,
+              githubRunId:e.GITHUB_RUN_ID,runAttempt:'1',nonce:r.nonce,issuedAt:a.issuedAt,expiresAt:r.expiresAt,waitingRecordsSha256:a.waitingRecordsSha256,
+              authorization:'ONE_PAID_CODEX_EXECUTION',importAuthorization:false};
+            if(m.canonical(a)!==m.canonical(expected)||e.GITHUB_RUN_ATTEMPT!=='1'||!/^[1-9][0-9]{0,15}$/.test(e.GITHUB_RUN_ID)
+              ||e.GITHUB_REPOSITORY!==p.githubRepository||e.GITHUB_REPOSITORY_ID!==p.githubRepositoryId||e.WORKFLOW_SHA!==p.workflowCommitSha
+              ||e.GITHUB_WORKFLOW_REF!==p.githubRepository+'/'+p.workflowPath+'@'+e.GITHUB_REF
+              ||p.codexActionCommitSha!=='306c6a196a99dcc6582530c396a19d2672d5e9ec'||p.codexVersion!=='0.171.0'
+              ||typeof a.issuedAt!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(a.issuedAt)
+              ||new Date(a.issuedAt).toISOString()!==a.issuedAt||!/^sha256:[0-9a-f]{64}$/.test(a.waitingRecordsSha256)
+              ||!Number.isSafeInteger(now)||Date.parse(a.issuedAt)>now+2000||Date.parse(a.issuedAt)<Date.parse(r.issuedAt)-2000
+              ||Date.parse(r.expiresAt)-Date.parse(a.issuedAt)<=1200002||now>=Date.parse(r.expiresAt))fail();
+            const key=createPublicKey({key:Buffer.from(e.OWNER_SPKI,'hex'),type:'spki',format:'der'});
+            if(key.asymmetricKeyType!=='ed25519'||!verify(null,Buffer.from('AIOS:EXTERNAL-IMPORT:PAID-EXECUTION:TEST:V1\n'+env.payload),key,Buffer.from(env.signature,'hex')))fail();
+            return a;
+          }
+          // END PAID_GATE
+          const approval=Buffer.from(e.APPROVAL_B64,'base64'); if(approval.length>8192||approval.toString('base64')!==e.APPROVAL_B64)throw Error('APPROVAL_ENCODING');
+          paidGate(approval.toString('utf8'),v,e);
+          if(Date.parse(v.request.expiresAt)-Date.now()<=600002) throw Error('REQUEST_VERIFICATION_BUDGET');
+          const git=args=>execFileSync('git',args,{encoding:'utf8',timeout:15000,maxBuffer:65536});
+          git(['-C','_review','fetch','--no-tags','--depth=1','https://github.com/'+pins.githubRepository+'.git',pins.baseSha]);
+          if(git(['-C','_review','rev-parse','FETCH_HEAD']).trim()!==pins.baseSha) throw Error('BASE_SHA');
+          const tree=git(['-C','_review','ls-tree','-r',pins.baseSha]);
+          if(!/^100644 blob [0-9a-f]{40}\tsum.mjs\n100644 blob [0-9a-f]{40}\tsum.test.mjs\n$/.test(tree)
+            || /^parent /m.test(git(['-C','_review','cat-file','commit',pins.baseSha]))
+            || git(['-C','_review','show',pins.baseSha+':sum.mjs'])!==m.baseSource || git(['-C','_review','show',pins.baseSha+':sum.test.mjs'])!==m.testSource) throw Error('BASE_FIXTURE');
+          if(typeof e.PATCH_B64!=='string' || e.PATCH_B64.length>10924 || !/^[A-Za-z0-9+/]*={0,2}$/.test(e.PATCH_B64)) throw Error('PATCH_BOUND');
+          const bytes=Buffer.from(e.PATCH_B64,'base64'); if(bytes.length>8192 || bytes.toString('base64')!==e.PATCH_B64 || !Buffer.from(bytes.toString('utf8')).equals(bytes)) throw Error('PATCH_ENCODING');
+          const report=m.canonical(await m.verifyPatch(bytes.toString('utf8'),v.requestSha256));
+          // Public bounded byte record only. This is NOT a final job conclusion,
+          // platform attestation, import receipt or independent Owner custody.
+          const transfer=m.canonical({requestWireBase64:Buffer.from(e.REQUEST_WIRE).toString('base64'),patchBase64:e.PATCH_B64,reportBase64:Buffer.from(report).toString('base64')});
+          if(Buffer.byteLength(transfer)>65536) throw Error('TRANSFER_BOUND');
+          fs.mkdirSync(e.RUNNER_TEMP+'/external-evidence',{mode:0o700});
+          fs.writeFileSync(e.RUNNER_TEMP+'/external-evidence/external-evidence.json',transfer,{flag:'wx',mode:0o600});
+          fs.appendFileSync(e.GITHUB_OUTPUT,'artifact_name=m4xi-'+v.request.nonce+'-'+e.GITHUB_RUN_ID+'-a1\n');
+          NODE
+      - name: Publish one bounded verifier artifact
+        # Immutable source verified; publication still needs separate Owner approval.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.independent.outputs.artifact_name }}
+          path: ${{ runner.temp }}/external-evidence/external-evidence.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: false
+          archive: true
+          include-hidden-files: false
