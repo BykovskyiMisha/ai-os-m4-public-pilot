@@ -199,6 +199,7 @@ jobs:
           working-directory: ${{ github.workspace }}/work
           sandbox: workspace-write
           safety-strategy: drop-sudo
+          allow-bot-users: 'aios-m4-pilot-dispatch[bot]'
           codex-version: ${{ steps.admitted.outputs.codex_version }}
           model: ${{ steps.admitted.outputs.model }}
       - name: Capture raw patch as untrusted job output
